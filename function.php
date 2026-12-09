@@ -227,9 +227,50 @@ function get_midtrans_snap_token($order_id, $gross_amount, $customer_name, $item
     return $result['token'] ?? '';
 }
 
-// Proses Pembuatan Order & Token Semua Pembayaran Pembayaran
-function proses_checkout_pesanan_v2($user_id, $alamat, $kota_tujuan, $kurir, $catatan) {
+// Pastikan kolom lokasi peta & rincian tagihan tersedia pada tabel orders
+function ensure_orders_schema() {
     global $conn;
+    static $checked = false;
+    if ($checked) {
+        return;
+    }
+    $checked = true;
+
+    $cols_res = mysqli_query($conn, "SHOW COLUMNS FROM orders");
+    if (!$cols_res) {
+        return;
+    }
+    $existing = [];
+    while ($row = mysqli_fetch_assoc($cols_res)) {
+        $existing[$row['Field']] = true;
+    }
+
+    $needed = [
+        'latitude'      => "ALTER TABLE orders ADD COLUMN latitude DECIMAL(10,7) NULL AFTER kota_tujuan",
+        'longitude'     => "ALTER TABLE orders ADD COLUMN longitude DECIMAL(10,7) NULL AFTER latitude",
+        'jarak_km'      => "ALTER TABLE orders ADD COLUMN jarak_km DECIMAL(8,2) DEFAULT 0.00 AFTER longitude",
+        'tarif_per_kg'  => "ALTER TABLE orders ADD COLUMN tarif_per_kg DECIMAL(12,2) DEFAULT 0.00 AFTER jarak_km",
+        'biaya_layanan' => "ALTER TABLE orders ADD COLUMN biaya_layanan DECIMAL(12,2) DEFAULT 0.00 AFTER ongkir"
+    ];
+
+    foreach ($needed as $col => $alter_sql) {
+        if (!isset($existing[$col])) {
+            @mysqli_query($conn, $alter_sql);
+        }
+    }
+}
+
+// Proses Pembuatan Order & Token Semua Pembayaran Pembayaran
+function proses_checkout_pesanan_v2($user_id, $alamat, $kota_tujuan, $kurir, $catatan, $lat = null, $lng = null) {
+    global $conn;
+
+    ensure_orders_schema();
+
+    $alamat = trim((string) $alamat);
+    $kota_tujuan = trim((string) $kota_tujuan);
+    if ($alamat === '' || $kota_tujuan === '') {
+        return ['status' => false, 'message' => 'Alamat pengiriman dan lokasi kota tujuan wajib diisi.'];
+    }
 
     $cart_items = query("SELECT k.qty, k.produk_id, p.harga, p.nama, p.stok, p.berat 
                          FROM keranjang k JOIN produk p ON k.produk_id = p.id 
@@ -251,30 +292,46 @@ function proses_checkout_pesanan_v2($user_id, $alamat, $kota_tujuan, $kurir, $ca
         $total_berat_gram   += ($berat_item * $item['qty']);
     }
 
-    // Hitung Ongkir
-    $ongkir                  = hitung_ongkos_kirim($kota_tujuan, $total_berat_gram, $kurir);
-    $total_bayar_keseluruhan = $total_harga_barang + $ongkir;
+    // Hitung Ongkir Berbasis Lokasi Peta & Rincian Biaya
+    $ongkir_detail           = hitung_ongkir_detail($kota_tujuan, $total_berat_gram, $kurir, $lat, $lng);
+    $ongkir                  = (int) $ongkir_detail['ongkir'];
+    $biaya_layanan           = (int) BIAYA_LAYANAN_TRANSAKSI;
+    $total_bayar_keseluruhan = $total_harga_barang + $ongkir + $biaya_layanan;
 
     $order_id      = 'ORD-' . time() . '-' . $user_id;
     $user_name     = $_SESSION['user']['nama'] ?? 'Customer';
     $alamat_clean  = mysqli_real_escape_string($conn, $alamat);
     $kota_clean    = mysqli_real_escape_string($conn, $kota_tujuan);
-    $kurir_clean   = mysqli_real_escape_string($conn, strtoupper($kurir));
+    $kurir_clean   = mysqli_real_escape_string($conn, $ongkir_detail['kurir']);
+    $layanan_clean = mysqli_real_escape_string($conn, $ongkir_detail['layanan']);
     $catatan_clean = mysqli_real_escape_string($conn, $catatan);
 
-    // Payload Item
+    $lat_sql       = ($lat !== null && $lat !== '' && is_numeric($lat)) ? sprintf('%.7f', (float) $lat) : 'NULL';
+    $lng_sql       = ($lng !== null && $lng !== '' && is_numeric($lng)) ? sprintf('%.7f', (float) $lng) : 'NULL';
+    $jarak_km_val  = (float) $ongkir_detail['jarak_km'];
+    $tarif_kg_val  = (float) $ongkir_detail['tarif_per_kg'];
+
+    // Payload Item Midtrans (harus cocok dengan gross_amount)
     $items_payload = $cart_items;
     $items_payload[] = [
         'produk_id' => 'ONGKIR',
         'harga'     => $ongkir,
         'qty'       => 1,
-        'nama'      => "Ongkos Kirim ($kurir_clean)"
+        'nama'      => "Ongkir {$kurir_clean} ({$ongkir_detail['berat_kg']}kg, {$jarak_km_val}km)"
     ];
+    if ($biaya_layanan > 0) {
+        $items_payload[] = [
+            'produk_id' => 'LAYANAN',
+            'harga'     => $biaya_layanan,
+            'qty'       => 1,
+            'nama'      => 'Biaya Layanan & Penanganan'
+        ];
+    }
 
     $snap_token = get_midtrans_snap_token($order_id, $total_bayar_keseluruhan, $user_name, $items_payload);
 
-    $sql_order = "INSERT INTO orders (order_id, user_id, total_harga, total_berat, ongkir, status, snap_token, alamat_pengiriman, kota_tujuan, kurir, catatan) 
-                  VALUES ('$order_id', $user_id, $total_bayar_keseluruhan, $total_berat_gram, $ongkir, 'pending', '$snap_token', '$alamat_clean', '$kota_clean', '$kurir_clean', '$catatan_clean')";
+    $sql_order = "INSERT INTO orders (order_id, user_id, total_harga, total_berat, ongkir, biaya_layanan, status, snap_token, alamat_pengiriman, kota_tujuan, latitude, longitude, jarak_km, tarif_per_kg, kurir, layanan_ekspedisi, catatan) 
+                  VALUES ('$order_id', $user_id, $total_bayar_keseluruhan, $total_berat_gram, $ongkir, $biaya_layanan, 'pending', '$snap_token', '$alamat_clean', '$kota_clean', $lat_sql, $lng_sql, $jarak_km_val, $tarif_kg_val, '$kurir_clean', '$layanan_clean', '$catatan_clean')";
     
     if (mysqli_query($conn, $sql_order)) {
         foreach ($cart_items as $item) {
